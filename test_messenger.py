@@ -70,6 +70,23 @@ class MessengerTests(unittest.TestCase):
             self.assertNotIn(result['token'], digests)
             self.assertIn(hashlib.sha256(result['token'].encode()).hexdigest(), digests)
 
+    def test_profile_name_is_validated_saved_and_visible_to_other_clients(self):
+        owner = self.clients[2]
+        account = self.accounts[2]['user']
+        for value in [' ', 'а' * 61, 'Қате\nаты', 3]:
+            with self.subTest(value=value):
+                self.assert_status(400, lambda: owner.request('/profile', {'name': value}))
+        self.assert_status(401, lambda: Client(self.url).request('/profile', {'name': 'Жаңа есім'}))
+        expected = {**account, 'name': 'Жаңа есім'}
+        result = owner.request('/profile', {'name': '  Жаңа есім  ', 'username': 'changed'})
+        self.assertEqual(result, {'user': expected})
+        other_users = self.clients[0].request('/sync')['users']
+        entry = next(user for user in other_users if user['id'] == account['id'])
+        self.assertEqual({key: entry[key] for key in expected}, expected)
+        signed_in = Client(self.url).request('/login',
+            {'username': account['username'], 'password': 'Study-password-2026'})
+        self.assertEqual(signed_in['user'], expected)
+
     def test_exchange_unicode_and_read_counts(self):
         message, data = self.send()
         bob = self.clients[1]
@@ -79,8 +96,7 @@ class MessengerTests(unittest.TestCase):
         received = bob.request(f'/sync?peer={alice_id}&after={message["id"] - 1}')
         self.assertEqual(received['messages'][0]['body'], data['body'])
         self.assertEqual(received['messages'][0]['sender'], alice_id)
-        after = bob.request('/sync')
-        self.assertEqual(next(u for u in after['users'] if u['id'] == alice_id)['unread'], 0)
+        self.assertEqual(next(u for u in received['users'] if u['id'] == alice_id)['unread'], 0)
 
     def test_no_access_to_other_peoples_conversation(self):
         sent, _ = self.send('Жеке хат алмасу')
@@ -109,7 +125,8 @@ class MessengerTests(unittest.TestCase):
         alice = self.accounts[0]['user']['id']
         bob = self.accounts[1]['user']['id']
         with self.server.store.connect() as db:
-            start = db.execute('SELECT coalesce(max(id),0) FROM messages').fetchone()[0]
+            start = db.execute('INSERT INTO messages(sender,recipient,body,sent,nonce) VALUES(?,?,?,?,?)',
+                               (alice, bob, 'Алдыңғы хат', time.time(), secrets.token_urlsafe(20))).lastrowid
             db.executemany('INSERT INTO messages(sender,recipient,body,sent,nonce) VALUES(?,?,?,?,?)',
                            [(alice, bob, f'Хабарлама {i}', time.time(), secrets.token_urlsafe(20)) for i in range(105)])
         first = self.clients[1].request(f'/sync?peer={alice}&after={start}')
@@ -117,9 +134,18 @@ class MessengerTests(unittest.TestCase):
         self.assertTrue(first['has_more'])
         with self.server.store.connect() as db:
             self.assertEqual(db.execute('SELECT count(*) FROM messages WHERE id>? AND read_at IS NULL', (start,)).fetchone()[0], 5)
+            self.assertIsNone(db.execute('SELECT read_at FROM messages WHERE id=?', (start,)).fetchone()[0])
+            marker = db.execute('SELECT read_at FROM messages WHERE id=?', (first['messages'][-1]['id'],)).fetchone()[0]
+            self.assertIsNotNone(marker)
         second = self.clients[1].request(f'/sync?peer={alice}&after={first["messages"][-1]["id"]}')
         self.assertEqual(len(second['messages']), 5)
         self.assertFalse(second['has_more'])
+        exact = self.clients[1].request(f'/sync?peer={alice}&after={first["messages"][4]["id"]}')
+        self.assertEqual(len(exact['messages']), 100)
+        self.assertFalse(exact['has_more'])
+        with self.server.store.connect() as db:
+            self.assertEqual(db.execute('SELECT read_at FROM messages WHERE id=?', (first['messages'][-1]['id'],)).fetchone()[0], marker)
+        self.clients[1].request(f'/sync?peer={alice}&after={start - 1}')
 
     def test_message_validation(self):
         base = {'recipient': self.accounts[1]['user']['id'], 'body': 'x', 'nonce': secrets.token_urlsafe(20)}

@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 MAX_BODY = 32768
 PASSWORD_ROUNDS = 600000
 SESSION_SECONDS = 86400
+SYNC_PAGE_SIZE = 100
 
 
 class APIError(Exception):
@@ -97,12 +98,11 @@ class Store:
 
     def register(self, data):
         username = field(data, 'username').strip().lower()
-        name = field(data, 'name').strip()
+        name = field(data, 'name')
         password = field(data, 'password')
         if not re.fullmatch(r'[a-z0-9_]{3,24}', username):
             raise APIError(400, 'Логин 3–24 латын әрпінен, саннан немесе _ таңбасынан тұруы керек.')
-        if not name or len(name) > 60 or any(ord(c) < 32 for c in name):
-            raise APIError(400, 'Аты 1–60 таңбадан тұруы керек.')
+        name = display_name(name)
         if not 10 <= len(password) <= 128:
             raise APIError(400, 'Құпиясөз 10–128 таңбадан тұруы керек.')
         salt = secrets.token_hex(16)
@@ -130,8 +130,29 @@ class Store:
         with self.connect() as db:
             return self.session(db, user)
 
+    def update_profile(self, user_id, data):
+        name = display_name(field(data, 'name'))
+        with self.connect() as db:
+            db.execute('UPDATE users SET name=? WHERE id=?', (name, user_id))
+            user = db.execute('SELECT id,username,name FROM users WHERE id=?', (user_id,)).fetchone()
+            return {'user': self.public(user)}
+
     def sync(self, user_id, peer, after):
         with self.connect() as db:
+            messages = []
+            has_more = False
+            if peer:
+                if not db.execute('SELECT 1 FROM users WHERE id=?', (peer,)).fetchone():
+                    raise APIError(404, 'Пайдаланушы табылмады.')
+                messages = db.execute('''SELECT id,sender,recipient,body,sent FROM messages
+                    WHERE deleted=0 AND id>? AND ((sender=? AND recipient=?) OR (sender=? AND recipient=?))
+                    ORDER BY id LIMIT ?''', (after, user_id, peer, peer, user_id, SYNC_PAGE_SIZE + 1)).fetchall()
+                has_more = len(messages) > SYNC_PAGE_SIZE
+                messages = messages[:SYNC_PAGE_SIZE]
+                if messages:
+                    db.execute('''UPDATE messages SET read_at=? WHERE sender=? AND recipient=?
+                        AND id>? AND id<=? AND deleted=0 AND read_at IS NULL''',
+                               (time.time(), peer, user_id, after, messages[-1]['id']))
             users = db.execute('''
                 SELECT u.id,u.username,u.name,u.last_seen,
                 (SELECT count(*) FROM messages m WHERE m.sender=u.id AND m.recipient=?
@@ -141,19 +162,8 @@ class Store:
                     (m.sender=? AND m.recipient=u.id))) AS last_id
                 FROM users u WHERE u.id != ? ORDER BY last_id DESC,u.name LIMIT 500
             ''', (user_id, user_id, user_id, user_id)).fetchall()
-            messages = []
-            if peer:
-                if not db.execute('SELECT 1 FROM users WHERE id=?', (peer,)).fetchone():
-                    raise APIError(404, 'Пайдаланушы табылмады.')
-                messages = db.execute('''SELECT id,sender,recipient,body,sent FROM messages
-                    WHERE deleted=0 AND id>? AND ((sender=? AND recipient=?) OR (sender=? AND recipient=?))
-                    ORDER BY id LIMIT 100''', (after, user_id, peer, peer, user_id)).fetchall()
-                # Mark only delivered messages, not newer messages omitted by the page limit.
-                if messages:
-                    db.execute('UPDATE messages SET read_at=? WHERE sender=? AND recipient=? AND id<=?',
-                               (time.time(), peer, user_id, messages[-1]['id']))
             return {'users': [{**dict(u), 'online': time.time() - u['last_seen'] < 15} for u in users],
-                    'messages': [dict(m) for m in messages], 'has_more': len(messages) == 100}
+                    'messages': [dict(m) for m in messages], 'has_more': has_more}
 
     def send(self, user_id, data):
         peer = data.get('recipient')
@@ -183,6 +193,13 @@ def field(data, key):
     if not isinstance(value, str):
         raise APIError(400, 'Өріс жарамсыз: ' + key)
     return value
+
+
+def display_name(value):
+    name = value.strip()
+    if not name or len(name) > 60 or any(ord(c) < 32 for c in name):
+        raise APIError(400, 'Аты 1–60 таңбадан тұруы керек.')
+    return name
 
 
 class MessengerServer(ThreadingHTTPServer):
@@ -260,6 +277,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, operation(data))
             token = self.headers.get('Authorization', '').removeprefix('Bearer ')
             user = self.server.store.auth(token)
+            if method == 'POST' and path.path == '/profile':
+                return self.reply(200, self.server.store.update_profile(user['id'], data))
             if method == 'POST' and path.path == '/logout':
                 with self.server.store.connect() as db:
                     db.execute('DELETE FROM sessions WHERE digest=?', (hashlib.sha256(token.encode()).hexdigest(),))

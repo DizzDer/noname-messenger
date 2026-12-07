@@ -2,6 +2,7 @@
 import argparse
 import csv
 from datetime import datetime
+import os
 import secrets
 import sys
 import time
@@ -15,6 +16,7 @@ from PySide6.QtWidgets import (
 from api import Client, ClientError
 from decision import DEFAULT_WEIGHTS, TRAIN, demo_messages, evaluate_model, rank, validate_weights
 from network_config import load_profile
+from ranking_chart import RankingChart
 
 STYLE = """
 QWidget {background:#ffffff;color:#183238;font:14px 'Segoe UI';}
@@ -26,12 +28,14 @@ QLabel#title {font-size:23px;font-weight:700;}
 QLabel#brand {font-size:19px;font-weight:700;}
 QLabel#avatar {background:#bcebe6;color:#087f79;border-radius:18px;font-size:17px;font-weight:700;}
 QLabel#muted {color:#547079;font-size:12px;}
+QLabel#emptyState {color:#547079;font-size:15px;}
 QLineEdit,QComboBox,QPlainTextEdit {background:white;border:1px solid #dae7e8;border-radius:7px;padding:9px;}
 QLineEdit:focus {border-color:#087f79;}
 QPushButton {background:#d8efec;color:#086d68;border:0;border-radius:7px;padding:9px 13px;font-weight:600;}
 QPushButton:hover {background:#c6e8e4;}
 QPushButton#primary {background:#087f79;color:white;}
 QPushButton#primary:hover {background:#066a65;}
+QPushButton:disabled,QPushButton#primary:disabled {background:#edf4f5;color:#547079;}
 QListWidget {border:0;outline:0;}
 QListWidget#people {background:#edf4f5;}
 QListWidget#people::item {padding:12px 8px;border-radius:7px;}
@@ -84,7 +88,7 @@ class Request(QRunnable):
 
 
 class Window(QMainWindow):
-    def __init__(self, address=None, ca=None):
+    def __init__(self, address=None, ca=None, *, demo_user=None, demo_password=None, local_demo=False):
         super().__init__()
         self.setWindowTitle('Noname Messenger')
         self.resize(1080, 700)
@@ -101,7 +105,14 @@ class Window(QMainWindow):
         self.tasks = {}
         self.retry_messages = {}
         self.closed = False
-        self.preferences = QSettings('Noname', 'Messenger')
+        self.demo_user = demo_user
+        self._demo_password = demo_password if demo_user else None
+        settings_name = 'Messenger'
+        if demo_user:
+            settings_name = 'MessengerDemo'
+        elif local_demo:
+            settings_name = 'MessengerLocal'
+        self.preferences = QSettings('Noname', settings_name)
         try:
             self.weights = validate_weights({key: self.preferences.value('weight_' + key, value, type=float)
                                              for key, value in DEFAULT_WEIGHTS.items()})
@@ -119,7 +130,7 @@ class Window(QMainWindow):
         self.timer.timeout.connect(self.refresh)
         self.apply_preferences()
 
-    def request(self, operation, success, quiet=False):
+    def request(self, operation, success, quiet=False, on_error=None):
         lane = 'poll_busy' if quiet else 'busy'
         if getattr(self, lane) or self.closed:
             return False
@@ -128,26 +139,29 @@ class Window(QMainWindow):
         task = Request(operation)
         key = id(task)
         self.tasks[key] = task
-        if hasattr(self, 'send_button') and not quiet:
-            self.send_button.setEnabled(False)
+        if not quiet:
+            self.update_controls()
         def finished(result, error):
             self.tasks.pop(key, None)
             if self.closed or epoch != self.epoch:
                 return
             setattr(self, lane, False)
             if not quiet:
-                self.send_button.setEnabled(True)
+                self.update_controls()
             if error is None:
                 success(result)
                 return
             status = getattr(error, 'status', 0)
             if quiet:
-                self.status.setText('Байланыс үзілді. Қайта қосылу әрекеті жүріп жатыр.')
+                self.link_status.setText('Байланыс үзілді. Қайта қосылу жүріп жатыр.')
                 if status == 401:
-                    self.clear_session()
+                    self.clear_session('Сеанс аяқталды. Қайта кіріңіз.')
                 return
             detail = str(error) if isinstance(error, ClientError) else 'Әрекетті орындау мүмкін болмады.'
-            QMessageBox.warning(self, 'Noname Messenger', detail)
+            if on_error:
+                on_error(detail)
+            else:
+                QMessageBox.warning(self, 'Noname Messenger', detail)
         task.result.done.connect(finished, Qt.ConnectionType.QueuedConnection)
         QThreadPool.globalInstance().start(task)
         return True
@@ -160,22 +174,28 @@ class Window(QMainWindow):
         title.setObjectName('title')
         body.addWidget(title)
         body.addWidget(QLabel('Жеке хат алмасу және жауап беру кезегін талдау'))
+        self.demo_note = QLabel('Демо тіркелгісі дайын. «Кіру» батырмасын басыңыз.')
+        self.demo_note.setObjectName('muted')
+        self.demo_note.setWordWrap(True)
+        self.demo_note.setVisible(bool(self.demo_user))
+        body.addWidget(self.demo_note)
         body.addStretch()
         form = QFormLayout()
         self.mode = QComboBox()
         self.mode.addItems(['Кіру', 'Тіркелу'])
         self.address = QLineEdit(address)
         self.login = QLineEdit()
+        self.login.setPlaceholderText('Пайдаланушы логині')
         self.name = QLineEdit()
         self.password = QLineEdit()
         self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password.setMaxLength(128)
         form.addRow('Әрекет', self.mode)
         form.addRow('Сервер мекенжайы', self.address)
         form.addRow('Логин', self.login)
         form.addRow('Аты', self.name)
         form.addRow('Құпиясөз', self.password)
-        self.name.setEnabled(False)
-        self.mode.currentIndexChanged.connect(lambda i: self.name.setEnabled(i == 1))
+        form.setRowVisible(self.name, False)
         body.addLayout(form)
         self.ca = ca
         self.profile_note = QLabel('Бірнеше құрылғы үшін сервердің connection.json файлын ашыңыз.')
@@ -186,7 +206,15 @@ class Window(QMainWindow):
         self.auth_status = QLabel('')
         self.auth_status.setWordWrap(True)
         body.addWidget(self.auth_status)
-        body.addWidget(button('Жалғастыру', self.authenticate, True))
+        self.auth_button = button('Кіру', self.authenticate, True)
+        body.addWidget(self.auth_button)
+        def change_mode(index):
+            registering = index == 1
+            form.setRowVisible(self.name, registering)
+            self.auth_button.setText('Тіркелу' if registering else 'Кіру')
+            self.password.setPlaceholderText('Кемінде 10 таңба' if registering else '')
+            self.auth_status.clear()
+        self.mode.currentIndexChanged.connect(change_mode)
         self.password.returnPressed.connect(self.authenticate)
         body.addStretch()
         self.stack.addWidget(self.scroll_page(page))
@@ -211,16 +239,27 @@ class Window(QMainWindow):
         brand_row.addWidget(brand, 1)
         left.addLayout(brand_row)
         self.account = QLabel()
+        self.account.setTextFormat(Qt.TextFormat.PlainText)
+        self.account.setWordWrap(True)
         left.addWidget(self.account)
+        self.profile_button = button('Профиль', self.show_profile)
+        left.addWidget(self.profile_button)
         left.addWidget(QLabel('Чаттар'))
         self.people_filter = QLineEdit()
         self.people_filter.setPlaceholderText('Чат іздеу')
+        self.people_filter.setClearButtonEnabled(True)
         self.people_filter.textChanged.connect(self.render_people)
         left.addWidget(self.people_filter)
         self.people = QListWidget()
         self.people.setObjectName('people')
         self.people.currentItemChanged.connect(self.choose)
         left.addWidget(self.people, 1)
+        self.people_empty = QLabel('Басқа пайдаланушы тіркелгенде, ол осында көрінеді.')
+        self.people_empty.setObjectName('emptyState')
+        self.people_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.people_empty.setWordWrap(True)
+        left.addWidget(self.people_empty, 1)
+        self.people.setVisible(False)
         left.addWidget(button('Шығу', self.logout))
         self.chat_title = QLabel('Сұхбаттасушыны таңдаңыз')
         self.chat_title.setTextFormat(Qt.TextFormat.PlainText)
@@ -231,20 +270,32 @@ class Window(QMainWindow):
         self.peer_avatar = self.avatar('…')
         header_row.addWidget(self.peer_avatar)
         header_row.addWidget(self.chat_title, 1)
-        header_row.addWidget(button('ЖИ және жауап кезегі', self.analyze))
+        self.analyze_button = button('ЖИ және жауап кезегі', self.analyze)
+        header_row.addWidget(self.analyze_button)
         right.addWidget(header)
         self.message_filter = QLineEdit()
         self.message_filter.setPlaceholderText('Хат мәтіні бойынша іздеу')
+        self.message_filter.setClearButtonEnabled(True)
         self.message_filter.textChanged.connect(self.render_messages)
         right.addWidget(self.message_filter)
         self.history = QListWidget()
         self.history.setObjectName('history')
         self.history.setWordWrap(True)
-        right.addWidget(self.history, 1)
+        self.history.currentItemChanged.connect(self.update_controls)
+        self.history_empty = QLabel('Хаттарды көру үшін сол жақтан чат таңдаңыз.')
+        self.history_empty.setObjectName('emptyState')
+        self.history_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.history_empty.setWordWrap(True)
+        self.history_stack = QStackedWidget()
+        self.history_stack.addWidget(self.history_empty)
+        self.history_stack.addWidget(self.history)
+        right.addWidget(self.history_stack, 1)
         controls = QHBoxLayout()
-        controls.addWidget(button('Өңдеу', self.edit))
-        controls.addWidget(button('Жою', self.delete))
-        controls.addWidget(button('Тарихты сақтау', self.export_history))
+        self.edit_button = button('Өңдеу', self.edit)
+        self.delete_button = button('Жою', self.delete)
+        self.export_button = button('Тарихты сақтау', self.export_history)
+        for control in (self.edit_button, self.delete_button, self.export_button):
+            controls.addWidget(control)
         controls.addStretch()
         right.addLayout(controls)
         composer_panel = QWidget()
@@ -258,9 +309,15 @@ class Window(QMainWindow):
         self.send_button = button('Жіберу', self.send, True)
         composer.addWidget(self.send_button)
         right.addWidget(composer_panel)
+        status_row = QHBoxLayout()
         self.status = QLabel()
         self.status.setObjectName('muted')
-        right.addWidget(self.status)
+        self.status.setWordWrap(True)
+        status_row.addWidget(self.status, 1)
+        self.link_status = QLabel()
+        self.link_status.setObjectName('muted')
+        status_row.addWidget(self.link_status)
+        right.addLayout(status_row)
         self.tabs = QTabWidget()
         self.tabs.addTab(page, 'Чаттар')
         self.tabs.addTab(self.connection_page(), 'Қосылым')
@@ -270,12 +327,30 @@ class Window(QMainWindow):
         self.tabs.addTab(self.help_page(), 'Көмек')
         self.tabs.currentChanged.connect(self.tab_changed)
         self.stack.addWidget(self.tabs)
-        menu = self.menuBar().addMenu('Әрекеттер')
-        menu.addAction('Жаңарту', self.refresh)
-        menu.addAction('Баптаулар', self.show_preferences)
-        menu.addAction('Қосылым', lambda: self.tabs.setCurrentIndex(1))
-        menu.addAction('Талдау', lambda: self.tabs.setCurrentIndex(4))
-        menu.addAction('Көмек', lambda: self.tabs.setCurrentIndex(5))
+        self.actions_menu = self.menuBar().addMenu('Әрекеттер')
+        self.actions_menu.addAction('Жаңарту', self.refresh)
+        self.actions_menu.addAction('Профиль', self.show_profile)
+        self.actions_menu.addAction('Баптаулар', self.show_preferences)
+        self.actions_menu.addAction('Қосылым', lambda: self.tabs.setCurrentIndex(1))
+        self.actions_menu.addAction('Талдау', lambda: self.tabs.setCurrentIndex(4))
+        self.actions_menu.addAction('Көмек', lambda: self.tabs.setCurrentIndex(5))
+        self.update_controls()
+
+    def update_controls(self):
+        connected = self.user is not None
+        chat_open = connected and bool(self.peer)
+        item = self.history.currentItem()
+        owns_selection = bool(item and item.data(Qt.ItemDataRole.UserRole + 1))
+        self.actions_menu.setEnabled(connected)
+        self.auth_button.setEnabled(not self.busy)
+        self.profile_button.setEnabled(connected and not self.busy)
+        self.body.setEnabled(chat_open)
+        self.message_filter.setEnabled(chat_open)
+        self.analyze_button.setEnabled(chat_open)
+        self.send_button.setEnabled(chat_open and not self.busy)
+        self.edit_button.setEnabled(chat_open and owns_selection and not self.busy)
+        self.delete_button.setEnabled(chat_open and owns_selection and not self.busy)
+        self.export_button.setEnabled(chat_open and bool(self.messages))
 
     @staticmethod
     def scroll_page(page):
@@ -343,7 +418,9 @@ class Window(QMainWindow):
             return
         def done(result):
             target.setText('Байланыс бар · ' + result['service'])
-        if not self.request(lambda: api.request('/health'), done):
+        if self.request(lambda: api.request('/health'), done, on_error=target.setText):
+            target.setText('Байланыс тексеріліп жатыр…')
+        else:
             target.setText('Ағымдағы сұрау аяқталғанша күтіңіз.')
 
     def tab_changed(self, index):
@@ -369,6 +446,48 @@ class Window(QMainWindow):
     def show_preferences(self):
         if self.user:
             self.tabs.setCurrentIndex(2)
+
+    def show_profile(self):
+        if not self.user or self.busy:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle('Жеке профиль')
+        dialog.setMinimumWidth(380)
+        form = QFormLayout(dialog)
+        username = QLineEdit(self.user['username'])
+        username.setReadOnly(True)
+        current_name = self.user['name']
+        name = QLineEdit(current_name)
+        name.setMaxLength(60)
+        form.addRow('Логин', username)
+        form.addRow('Көрінетін ат', name)
+        controls = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        save = controls.button(QDialogButtonBox.StandardButton.Save)
+        save.setText('Сақтау')
+        controls.button(QDialogButtonBox.StandardButton.Cancel).setText('Бас тарту')
+        save.setEnabled(False)
+        def check_name(text):
+            value = text.strip()
+            save.setEnabled(bool(value) and value != current_name)
+        name.textChanged.connect(check_name)
+        controls.accepted.connect(dialog.accept)
+        controls.rejected.connect(dialog.reject)
+        form.addRow(controls)
+        name.setFocus()
+        name.selectAll()
+        if dialog.exec() != QDialog.DialogCode.Accepted or not self.api:
+            return
+        api = self.api
+        data = {'name': name.text().strip()}
+        def updated(result):
+            self.user = result['user']
+            self.update_account()
+            self.tabs.setCurrentIndex(0)
+            self.status.setText('Профиль сақталды.')
+        self.request(lambda: api.request('/profile', data), updated)
+
+    def update_account(self):
+        self.account.setText(self.user['name'] + ' · @' + self.user['username'])
 
     def preferences_page(self):
         page = QWidget()
@@ -423,14 +542,21 @@ class Window(QMainWindow):
         if self.busy:
             return
         registering = self.mode.currentIndex() == 1
-        data = {'username': self.login.text(), 'password': self.password.text()}
+        data = {'username': self.login.text().strip(), 'password': self.password.text()}
+        if not data['username'] or not data['password']:
+            self.auth_status.setText('Логин мен құпиясөзді енгізіңіз.')
+            (self.login if not data['username'] else self.password).setFocus()
+            return
         if registering:
-            data['name'] = self.name.text()
+            data['name'] = self.name.text().strip()
+            if not data['name'] or len(data['password']) < 10:
+                self.auth_status.setText('Атыңызды енгізіп, кемінде 10 таңбалы құпиясөз таңдаңыз.')
+                return
         try:
             api = self.make_client()
         except (ClientError, ValueError, OSError) as error:
-            QMessageBox.warning(self, 'Мекенжай', str(error) if isinstance(error, ClientError)
-                                else 'Сервер мекенжайын немесе сертификатты тексеріңіз.')
+            self.auth_status.setText(str(error) if isinstance(error, ClientError)
+                                     else 'Сервер мекенжайын немесе сертификатты тексеріңіз.')
             return
         def done(result):
             self.api, self.user = api, result['user']
@@ -438,7 +564,8 @@ class Window(QMainWindow):
             self.poll_busy = False
             api.token = result['token']
             self.password.clear()
-            self.account.setText(self.user['name'] + ' · @' + self.user['username'])
+            self.auth_status.clear()
+            self.update_account()
             self.preferences.setValue('server', api.url)
             if self.ca_pem:
                 self.preferences.setValue('ca_pem', self.ca_pem)
@@ -447,8 +574,11 @@ class Window(QMainWindow):
             self.server_label.setText('Сервер\n' + api.url + '\n\nТіркелгі\n@' + self.user['username'])
             self.tabs.setCurrentIndex(0)
             self.stack.setCurrentIndex(1)
+            self.update_controls()
             self.refresh()
-        self.request(lambda: api.request('/register' if registering else '/login', data), done)
+        if self.request(lambda: api.request('/register' if registering else '/login', data),
+                        done, on_error=self.auth_status.setText):
+            self.auth_status.setText('Сервер жауабы күтіліп жатыр…')
 
     def refresh(self):
         if self.api is None or self.poll_busy or self.closed:
@@ -458,25 +588,31 @@ class Window(QMainWindow):
         def fetch():
             result = api.request(f'/sync?peer={peer}')
             messages = result['messages']
-            more = result['has_more']
-            while more:
-                page = api.request(f'/sync?peer={peer}&after={messages[-1]["id"]}')
-                messages.extend(page['messages'])
-                more = page['has_more']
-            return result
+            while result['has_more']:
+                result = api.request(f'/sync?peer={peer}&after={messages[-1]["id"]}')
+                messages.extend(result['messages'])
+            return result['users'], messages
         def done(result):
-            self.status.setText('Байланыс бар · HTTPS' if api.url.startswith('https:') else 'Байланыс бар · жергілікті режим')
-            if self.users != result['users']:
-                self.users = result['users']
+            users, messages = result
+            self.link_status.setText('Байланыс бар · HTTPS' if api.url.startswith('https:') else 'Жергілікті байланыс')
+            changed = self.people_rows(self.users) != self.people_rows(users)
+            self.users = users
+            if changed:
                 self.render_people()
-            if peer == self.peer and result['messages'] != self.messages:
-                self.messages = result['messages']
+            if peer == self.peer and messages != self.messages:
+                self.messages = messages
                 self.render_messages()
                 if self.tabs.currentIndex() == 3:
                     self.refresh_analysis()
+            elif peer and peer == self.peer and not self.messages:
+                self.history_empty.setText('Бұл чатта әлі хабарлама жоқ.')
             elif peer != self.peer and self.tabs.currentIndex() in (0, 3):
                 self.refresh()
         self.request(fetch, done, quiet=True)
+
+    @staticmethod
+    def people_rows(users):
+        return [(user['id'], user['name'], user['username'], user['unread']) for user in users]
 
     def render_people(self):
         query = self.people_filter.text().strip().casefold().lstrip('@')
@@ -510,7 +646,14 @@ class Window(QMainWindow):
             self.people.setItemWidget(item, row)
             if self.peer == user['id']:
                 self.people.setCurrentItem(item)
+                self.chat_title.setText(user['name'])
+                self.peer_avatar.setText(user['name'][:1].upper())
         self.people.blockSignals(False)
+        has_people = bool(self.people.count())
+        self.people.setVisible(has_people)
+        self.people_empty.setVisible(not has_people)
+        self.people_empty.setText('Іздеуге сай чат табылмады.' if query
+                                  else 'Басқа пайдаланушы тіркелгенде, ол осында көрінеді.')
 
     def choose(self, item, _previous):
         if item is None:
@@ -526,13 +669,22 @@ class Window(QMainWindow):
             self.peer_avatar.setText(name[:1].upper())
             self.messages = []
             self.history.clear()
+            self.message_filter.clear()
+            self.history_empty.setText('Хабарламалар жүктеліп жатыр…')
+            self.history_stack.setCurrentIndex(0)
+            self.status.clear()
+            self.update_controls()
             self.refresh_analysis()
             self.refresh()
 
     def render_messages(self):
-        query = self.message_filter.text().casefold()
+        query = self.message_filter.text().strip().casefold()
         selected = self.history.currentItem()
         selected_id = selected.data(Qt.ItemDataRole.UserRole) if selected else None
+        scroll_bar = self.history.verticalScrollBar()
+        previous_scroll = scroll_bar.value()
+        scrolled_to_bottom = previous_scroll == scroll_bar.maximum()
+        self.history.blockSignals(True)
         self.history.clear()
         for message in self.messages:
             if query not in message['body'].casefold():
@@ -541,6 +693,7 @@ class Window(QMainWindow):
             stamp = datetime.fromtimestamp(message['sent']).strftime('%d.%m %H:%M')
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, message['id'])
+            item.setData(Qt.ItemDataRole.UserRole + 1, mine)
             row = QWidget()
             row.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             row.setObjectName('chatRow')
@@ -577,8 +730,23 @@ class Window(QMainWindow):
             self.history.setItemWidget(item, row)
             if selected_id == message['id']:
                 self.history.setCurrentItem(item)
-        if selected_id is None:
+        self.history.blockSignals(False)
+        if self.history.count():
+            self.history_stack.setCurrentIndex(1)
+        else:
+            if not self.peer:
+                tip = 'Хаттарды көру үшін сол жақтан чат таңдаңыз.'
+            elif query:
+                tip = 'Іздеуге сай хабарлама табылмады.'
+            else:
+                tip = 'Бұл чатта әлі хабарлама жоқ.'
+            self.history_empty.setText(tip)
+            self.history_stack.setCurrentIndex(0)
+        if scrolled_to_bottom:
             self.history.scrollToBottom()
+        else:
+            scroll_bar.setValue(previous_scroll)
+        self.update_controls()
 
     def send(self):
         if self.busy or self.closed or not self.api:
@@ -601,6 +769,8 @@ class Window(QMainWindow):
                 self.body.clear()
             elif self.drafts.get(peer, '').strip() == body:
                 self.drafts.pop(peer, None)
+            if self.peer == peer:
+                self.status.setText('Хабарлама жіберілді.')
             self.refresh()
         if not self.request(lambda: api.request('/messages', data), done):
             self.status.setText('Хабар жіберіліп жатыр. Күтіңіз.')
@@ -642,7 +812,10 @@ class Window(QMainWindow):
 
     def mutate(self, path, data):
         api = self.api
-        if not self.request(lambda: api.request(path, data), lambda _: self.refresh()):
+        def done(_result):
+            self.status.setText('Өзгеріс сақталды.' if path.endswith('/edit') else 'Хабарлама жойылды.')
+            self.refresh()
+        if not self.request(lambda: api.request(path, data), done):
             self.status.setText('Жаңарту аяқталған соң әрекетті қайталаңыз.')
 
     def analyze(self):
@@ -668,6 +841,7 @@ class Window(QMainWindow):
         layout.addWidget(label)
         self.ai_table = self.ranking_table()
         self.ai_summary = label
+        self.ai_summary.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.ai_table, 1)
         self.ai_detail = self.detail_field()
         self.ai_table.itemSelectionChanged.connect(
@@ -788,6 +962,8 @@ class Window(QMainWindow):
         self.demo_summary = QLabel()
         self.demo_summary.setWordWrap(True)
         layout.addWidget(self.demo_summary)
+        self.demo_chart = RankingChart()
+        layout.addWidget(self.demo_chart)
         self.demo_table = self.ranking_table()
         layout.addWidget(self.demo_table)
         self.demo_detail = self.detail_field()
@@ -826,6 +1002,7 @@ class Window(QMainWindow):
 
     def refresh_demo_analysis(self):
         self.demo_rows = rank(demo_messages(self.demo_now), 0, self.demo_now, self.weights)
+        self.demo_chart.set_scores(self.demo_rows)
         self.update_formula()
         self.populate_ranking(self.demo_table, self.demo_rows)
         best = self.demo_rows[0]
@@ -845,7 +1022,8 @@ class Window(QMainWindow):
             'Әзірлеушілер: Қаһарман Нұрмухамед және Қанатұлы Қуат. Технологиялар: Python, PySide6, SQLite және HTTPS.',
             '1. Серверді іске қосып, қосылу профилін клиенттерге беріңіз. Әр пайдаланушы тіркелгі ашады. '
             '2. «Чаттар» бөлімінде адамды таңдап, хабар жіберіңіз. Чатты және хабар мәтінін іздеуге болады. '
-            'Өзіңіз жіберген хабарды таңдасаңыз, оны өңдеуге немесе жоюға болады.',
+            'Өзіңіз жіберген хабарды таңдасаңыз, оны өңдеуге немесе жоюға болады. '
+            'Көрінетін атыңызды «Профиль» арқылы өзгертіңіз.',
             '3. «ЖИ клиенті» бөлімінде кіріс хабарлардың салыстырмалы рейтингін қараңыз. Жолды таңдағанда '
             'толық мәтін мен балл үлестері ашылады. CSV есебін және чат тарихын өзіңіз таңдаған файлға сақтай аласыз.',
             '4. «Талдау» бөлімінде үш салмақты өзгертіп, шешімнің қалай өзгеретінін көрсетіңіз. '
@@ -927,7 +1105,7 @@ class Window(QMainWindow):
             return
         self.status.setText('Чат тарихы CSV файлына сақталды.')
 
-    def clear_session(self):
+    def clear_session(self, notice=''):
         self.epoch += 1
         self.busy = self.poll_busy = False
         self.api = self.user = None
@@ -938,6 +1116,8 @@ class Window(QMainWindow):
         self.retry_messages.clear()
         self.account.clear()
         self.people.clear()
+        self.people_filter.clear()
+        self.render_people()
         self.history.clear()
         self.body.clear()
         self.message_filter.clear()
@@ -950,6 +1130,15 @@ class Window(QMainWindow):
         self.ai_summary.setText('Талдау үшін чат таңдаңыз.')
         self.server_label.clear()
         self.connection_result.clear()
+        self.status.clear()
+        self.link_status.clear()
+        self.mode.setCurrentIndex(0)
+        self.password.clear()
+        if self.demo_user and self._demo_password:
+            self.login.setText(self.demo_user)
+            self.password.setText(self._demo_password)
+        self.auth_status.setText(notice)
+        self.render_messages()
         self.stack.setCurrentIndex(0)
 
     def logout(self):
@@ -960,6 +1149,7 @@ class Window(QMainWindow):
 
     def closeEvent(self, event):
         self.closed = True
+        self._demo_password = None
         self.epoch += 1
         self.timer.stop()
         event.accept()
@@ -970,10 +1160,31 @@ if __name__ == '__main__':
     parser.add_argument('--server', default=None)
     parser.add_argument('--ca')
     parser.add_argument('--profile')
+    parser.add_argument('--demo-user')
+    parser.add_argument('--demo-local', action='store_true')
     args = parser.parse_args()
     app = QApplication(sys.argv[:1])
     app.setStyleSheet(STYLE)
-    window = Window(args.server, args.ca)
+    password = os.environ.pop('NONAME_DEMO_PASSWORD', '') if args.demo_user else None
+    window = Window(args.server, args.ca, demo_user=args.demo_user, demo_password=password, local_demo=args.demo_local)
+    if args.demo_user:
+        from demo_data import DEMO_ACCOUNTS
+
+        name = DEMO_ACCOUNTS.get(args.demo_user)
+        if name and password:
+            window.setWindowTitle(f'Noname Messenger — {name} (демо)')
+            window.login.setText(args.demo_user)
+            window.password.setText(password)
+            screen = window.screen().availableGeometry()
+            index = list(DEMO_ACCOUNTS).index(args.demo_user)
+            if screen.width() >= 1840:
+                width = min(window.width(), (screen.width() - 48) // 2)
+                window.resize(width, window.height())
+                window.move(screen.left() + 16 + index * (width + 16), screen.top() + 36)
+            else:
+                window.move(screen.left() + 20 + index * 48, screen.top() + 20 + index * 40)
+        else:
+            window.demo_note.setText('Демо тіркелгісін ашу үшін start_demo.bat файлын іске қосыңыз.')
     if args.profile:
         try:
             profile = load_profile(args.profile)

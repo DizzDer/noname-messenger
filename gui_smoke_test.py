@@ -18,9 +18,9 @@ for candidate in (ROOT / 'noname-qa-deps', PROJECT / '.runtime', os.environ.get(
         sys.path.insert(0, str(candidate))
 sys.path.insert(0, str(PROJECT))
 
-from PySide6.QtCore import QSettings, QThreadPool, Qt
+from PySide6.QtCore import QSettings, QThreadPool, QTimer, Qt
 from PySide6.QtGui import QFont, QFontDatabase
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialogButtonBox, QFileDialog, QLineEdit, QMessageBox
 import client
 from lan_server import create_server
 
@@ -85,6 +85,8 @@ def main():
                 window = client.Window('http://127.0.0.1:1')
                 windows.append(window)
                 window.show()
+                window.authenticate()
+                assert 'енгізіңіз' in window.auth_status.text() and not window.busy
                 QFileDialog.getOpenFileName = lambda *_, **__: (str(profile), 'JSON (*.json)')
                 window.import_profile()
                 window.check_connection()
@@ -108,6 +110,7 @@ def main():
             passed.append('verified HTTPS profile import and two Qt registrations')
             choose(alice, bob.user['id'])
             choose(bob, alice.user['id'])
+            assert alice.history_stack.currentIndex() == 0 and alice.history_empty.text() == 'Бұл чатта әлі хабарлама жоқ.'
             for sender, text in [
                 (bob, 'Сәлем! Қорғауға дайынсың ба?'),
                 (alice, 'Иә, чат пен іздеуді көрсетемін.'),
@@ -120,6 +123,21 @@ def main():
                 settle(lambda: not sender.busy and not sender.body.text(), 'send acknowledgement')
             refresh_until(alice, lambda: len(alice.messages) == 5, 'incoming delivery')
             alice.grab().save(str(screenshots / 'chat.png'))
+            alice.message_filter.setText('  ШҰҒЫЛ ')
+            assert alice.history.count() == 1 and alice.history_stack.currentIndex() == 1
+            alice.history.setCurrentRow(0)
+            assert not alice.edit_button.isEnabled() and not alice.delete_button.isEnabled()
+            alice.message_filter.setText('сәйкес емес')
+            assert not alice.history.count() and alice.history_stack.currentIndex() == 0
+            assert 'табылмады' in alice.history_empty.text()
+            alice.message_filter.clear()
+            alice.history.setCurrentRow(1)
+            assert alice.edit_button.isEnabled() and alice.delete_button.isEnabled()
+            alice.people_filter.setText('no-such-person')
+            assert alice.people_empty.isVisible() and not alice.people.count()
+            alice.people_filter.clear()
+            assert alice.people.currentItem().data(Qt.ItemDataRole.UserRole) == bob.user['id']
+            passed.append('case-insensitive filters, empty states and own-message actions')
             alice.analyze()
             assert alice.ai_table.rowCount() == 3
             assert 'Хабарлама №' in alice.ai_detail.toPlainText()
@@ -144,11 +162,14 @@ def main():
             alice.tabs.setCurrentIndex(4)
             assert alice.demo_table.rowCount() == 3
             assert alice.demo_rows[0][5]['id'] == 1
+            assert alice.demo_chart.rows[0][0].text() == '№1'
             alice.weight_controls['urgency'].setValue(0)
             alice.weight_controls['wait'].setValue(100)
             alice.weight_controls['recent'].setValue(0)
             alice.save_weights()
             assert alice.demo_rows[0][5]['id'] == 2
+            assert alice.demo_chart.rows[0][0].text() == '№2'
+            assert alice.demo_chart.rows[0][1].value() == round(alice.demo_rows[0][0] * 100)
             assert alice.preferences.value('weight_wait', type=float) == 1
             reopened = client.Window('http://127.0.0.1:1')
             windows.append(reopened)
@@ -183,6 +204,38 @@ def main():
             assert alice.preferences.value('font', type=int) == 15 and alice.timer.interval() == 3000
             alice.grab().save(str(screenshots / 'settings.png'))
             passed.append('weights persist across windows and display preferences apply immediately')
+
+            def rename_profile():
+                dialog = app.activeModalWidget()
+                login, name = dialog.findChildren(QLineEdit)
+                assert login.isReadOnly() and login.text() == 'alice'
+                name.setText('Азат')
+                dialog.grab().save(str(screenshots / 'profile.png'))
+                dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save).click()
+
+            alice.tabs.setCurrentIndex(0)
+            QTimer.singleShot(0, rename_profile)
+            alice.profile_button.click()
+            settle(lambda: alice.user['name'] == 'Азат', 'profile saved')
+            refresh_until(bob, lambda: bob.chat_title.text() == 'Азат', 'updated profile in peer chat')
+            assert 'Азат' in alice.account.text() and alice.user['username'] == 'alice'
+            alice.people_filter.setText('Қуат')
+            alice.message_filter.setText('шұғыл')
+            alice.logout()
+            settle(lambda: alice.user is None and not alice.busy, 'logout')
+            assert alice.stack.currentIndex() == 0 and not alice.send_button.isEnabled()
+            assert not alice.people_filter.text() and not alice.message_filter.text()
+            alice.mode.setCurrentIndex(0)
+            alice.password.setText('wrong-criteria-password')
+            alice.authenticate()
+            settle(lambda: not alice.busy, 'wrong password inline')
+            assert 'қате' in alice.auth_status.text() and alice.stack.currentIndex() == 0
+            alice.grab().save(str(screenshots / 'auth-error.png'))
+            alice.password.setText('Criteria-Test-Password-2026')
+            alice.authenticate()
+            settle(lambda: alice.user is not None, 'login after logout')
+            assert alice.user['name'] == 'Азат'
+            passed.append('profile updates persist, peer name refreshes, logout clears state and auth errors stay inline')
             assert not warnings, warnings
             for window in windows:
                 window.close()
